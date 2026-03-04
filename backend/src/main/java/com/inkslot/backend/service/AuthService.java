@@ -11,16 +11,19 @@ import com.inkslot.backend.exception.InvalidCredentialsException;
 import com.inkslot.backend.repository.ArtistProfileRepository;
 import com.inkslot.backend.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.userdetails.UserDetails;
-import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class AuthService {
 
     private final UserRepository userRepository;
@@ -28,12 +31,15 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
     private final AuthenticationManager authenticationManager;
-    private final UserService userService;
+    private final CustomUserDetailsService customUserDetailsService;
 
     @Transactional
     public AuthResponse register(RegisterRequest request) {
+        log.info("Attempting to register user with email: {}", request.getEmail());
+        
         // Check if email already exists
         if (userRepository.existsByEmail(request.getEmail())) {
+            log.warn("Registration failed - email already exists: {}", request.getEmail());
             throw new DuplicateEmailException("Email already registered");
         }
 
@@ -42,66 +48,71 @@ public class AuthService {
         user.setEmail(request.getEmail());
         user.setPasswordHash(passwordEncoder.encode(request.getPassword()));
         user.setFullName(request.getFullName());
-        user.setRole("ARTIST");
+        user.setRole(request.getRole() != null ? request.getRole() : "ARTIST");
         user.setIsActive(true);
 
         User savedUser = userRepository.save(user);
+        log.info("User registered successfully with id: {}", savedUser.getId());
 
         // Create empty artist profile
         ArtistProfile artistProfile = new ArtistProfile();
         artistProfile.setUser(savedUser);
         artistProfileRepository.save(artistProfile);
 
-        // Generate tokens
-        UserDetails userDetails = userService.loadUserByUsername(savedUser.getEmail());
-        String accessToken = jwtService.generateToken(userDetails);
-        String refreshToken = jwtService.generateRefreshToken(userDetails);
-
-        // Build response
-        UserResponse userResponse = mapToUserResponse(savedUser, artistProfile);
-        return new AuthResponse(userResponse, accessToken, refreshToken);
+        return buildAuthResponse(savedUser, artistProfile);
     }
 
     public AuthResponse login(LoginRequest request) {
-        // Authenticate
+        log.info("Login attempt for email: {}", request.getEmail());
+        
         try {
             authenticationManager.authenticate(
                     new UsernamePasswordAuthenticationToken(request.getEmail(), request.getPassword())
             );
-        } catch (Exception e) {
+            log.info("Authentication successful for email: {}", request.getEmail());
+        } catch (BadCredentialsException e) {
+            log.warn("Authentication failed for email: {} - Invalid credentials", request.getEmail());
             throw new InvalidCredentialsException("Invalid email or password");
+        } catch (AuthenticationException e) {
+            log.warn("Authentication failed: {}", e.getMessage());
+            throw new InvalidCredentialsException("Authentication failed");
         }
 
-        // Get user
         User user = userRepository.findByEmail(request.getEmail())
-                .orElseThrow(() -> new InvalidCredentialsException("Invalid email or password"));
+                .orElseThrow(() -> {
+                    log.warn("User not found after authentication: {}", request.getEmail());
+                    return new InvalidCredentialsException("User not found");
+                });
 
-        // Get artist profile
+        if (!user.getIsActive()) {
+            log.warn("Login failed - account is inactive for user: {}", request.getEmail());
+            throw new InvalidCredentialsException("Account is inactive");
+        }
+
         ArtistProfile artistProfile = artistProfileRepository.findByUserId(user.getId())
                 .orElse(null);
 
-        // Generate tokens
-        UserDetails userDetails = userService.loadUserByUsername(user.getEmail());
+        log.info("Login successful for user: {}", user.getEmail());
+
+        return buildAuthResponse(user, artistProfile);
+    }
+
+    private AuthResponse buildAuthResponse(User user, ArtistProfile profile) {
+        UserDetails userDetails = customUserDetailsService.loadUserByUsername(user.getEmail());
         String accessToken = jwtService.generateToken(userDetails);
         String refreshToken = jwtService.generateRefreshToken(userDetails);
 
-        // Build response
-        UserResponse userResponse = mapToUserResponse(user, artistProfile);
-        return new AuthResponse(userResponse, accessToken, refreshToken);
-    }
-
-    private UserResponse mapToUserResponse(User user, ArtistProfile profile) {
-        UserResponse response = new UserResponse();
-        response.setId(user.getId());
-        response.setEmail(user.getEmail());
-        response.setFullName(user.getFullName());
-        response.setRole(user.getRole());
+        UserResponse userResponse = new UserResponse();
+        userResponse.setId(user.getId());
+        userResponse.setEmail(user.getEmail());
+        userResponse.setFullName(user.getFullName());
+        userResponse.setRole(user.getRole());
 
         if (profile != null) {
-            response.setProfileImageUrl(profile.getProfileImageUrl());
-            response.setBio(profile.getBio());
+            userResponse.setProfileImageUrl(profile.getProfileImageUrl());
+            userResponse.setBio(profile.getBio());
         }
 
-        return response;
+        return new AuthResponse(userResponse, accessToken, refreshToken);
     }
 }
